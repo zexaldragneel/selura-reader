@@ -1,5 +1,9 @@
 # Selura — Development Progress
-Last updated: 2026-10-20
+Last updated: 2026-12-18
+
+## NHentai 1.4.5 — chapter opening
+
+9b7fc04 caches one complete gallery's paths for 90 seconds, recreates mutable pages per read and temporarily deprioritizes slow image hosts. Six adapter tests passed. Build 21 failed Spotless. d8766b8 fixed formatting and signed source build 22 passed. Store PR 27 (f956e3a), run 69 published 104005. Public APK SHA-256 aec0d1e17467c1c48f75dbf701ae2fe30378fdae1822fd87e94acf9dc0c55d7e matches CI. Catalog comparison showed only the two version fields changed. No reader update or migration. Pending Android verification of first-page latency, subsequent pages and downloads.
 
 ## Device acceptance: NHentai v2 is fast — 2026-10-20
 - **Owner confirms:** "Its good now its fast" after the Selura NHentai version 2 preview. The reported multi-second/unfinished page-loading issue is subjectively improved and owner considers image loading fast. Do not claim measured milliseconds or absolute page completeness; neither was supplied. Treat signed APK build #12 `39392347725` as the current owner-accepted baseline, alongside independently verified contract/Gradle/signing checks.
