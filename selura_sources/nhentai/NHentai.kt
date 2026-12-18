@@ -74,6 +74,7 @@ class NHentai(
     private val baseUrlHost by lazy { baseUrl.toHttpUrl().host }
 
     private val lastHealthyCdn = AtomicReference<String?>(null)
+    private val lastHealthyThumbCdn = AtomicReference<String?>(null)
 
     override val supportsLatest = true
 
@@ -106,6 +107,14 @@ class NHentai(
                     imageServers = { nhConfig.imageServers },
                     lastGoodHost = { lastHealthyCdn.get() },
                     rememberGoodHost = { lastHealthyCdn.set(it) },
+                ),
+            )
+            .addInterceptor(
+                NhImageRecoveryInterceptor(
+                    imageServers = { nhConfig.thumbServers },
+                    lastGoodHost = { lastHealthyThumbCdn.get() },
+                    rememberGoodHost = { lastHealthyThumbCdn.set(it) },
+                    thumbnailMode = true,
                 ),
             )
             .addNetworkInterceptor(NhGalleryCacheInterceptor())
@@ -150,7 +159,9 @@ class NHentai(
             ?: "https://i1.nhentai.net"
 
     val thumbServer
-        get() = nhConfig.thumbServers.random()
+        get() = lastHealthyThumbCdn.get()?.let { "https://$it" }
+            ?: nhConfig.thumbServers.firstOrNull { it.startsWith("https://") }
+            ?: "https://t1.nhentai.net"
 
     // Preferences
 
@@ -344,6 +355,7 @@ class NHentai(
 
     override fun mangaDetailsParse(response: Response): SManga {
         val data = response.parseAs<Hentai>(json)
+        rememberPages(data)
 
         return SManga.create().apply {
             url = "/g/${data.id}/"
@@ -378,10 +390,36 @@ class NHentai(
 
     override fun chapterListParse(response: Response): List<SChapter> {
         val data = response.parseAs<Hentai>(json)
+        rememberPages(data)
         return listOf(data.toSChapter())
     }
 
     // Pages
+
+    // Retain only immutable paths. Page instances hold mutable reader state.
+    private data class RecentGallery(val id: String, val paths: List<String>, val savedAt: Long)
+    private val recentGallery = AtomicReference<RecentGallery?>(null)
+
+    private fun rememberPages(data: Hentai) {
+        if (data.pages.isEmpty() || data.pages.size > 2000 ||
+            data.pages.size != data.numPages || data.pages.any { it.path.isBlank() }
+        ) {
+            return
+        }
+        recentGallery.set(RecentGallery(data.id.toString(), data.pages.map { it.path }, System.nanoTime()))
+    }
+
+    override fun fetchPageList(chapter: SChapter): Observable<List<Page>> = Observable.defer {
+        val cached = recentGallery.get()
+        if (cached != null && chapter.url == "/g/${cached.id}/" &&
+            System.nanoTime() - cached.savedAt in 0L..TimeUnit.SECONDS.toNanos(90)
+        ) {
+            val server = imageServer
+            Observable.just(cached.paths.mapIndexed { i, path -> Page(i, imageUrl = "$server/$path") })
+        } else {
+            super.fetchPageList(chapter)
+        }
+    }
 
     override fun pageListRequest(chapter: SChapter): Request {
         val id = chapter.url.removeSurrounding("/g/", "/")
@@ -390,6 +428,7 @@ class NHentai(
 
     override fun pageListParse(response: Response): List<Page> {
         val data = response.parseAs<Hentai>(json)
+        rememberPages(data)
         if (data.numPages > 0 && data.pages.size != data.numPages) {
             throw IOException(
                 "Incomplete gallery data: expected ${data.numPages} pages, " +
@@ -531,8 +570,15 @@ class NHentai(
         private val imageServers: () -> List<String>,
         private val lastGoodHost: () -> String?,
         private val rememberGoodHost: (String) -> Unit,
+        private val thumbnailMode: Boolean = false,
     ) : Interceptor {
-        private val allowedHost = Regex("""^i[0-9]+\.nhentai\.net$""")
+        private val allowedHost = if (thumbnailMode) {
+            Regex("""^t[0-9]+\.nhentai\.net$""")
+        } else {
+            Regex("""^i[0-9]+\.nhentai\.net$""")
+        }
+
+        private val slowHost = AtomicReference<Pair<String, Long>?>(null)
 
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
@@ -543,20 +589,27 @@ class NHentai(
                 .map { it.host }
                 .distinct()
             val previous = lastGoodHost()?.takeIf { it in alternativeHosts }
+            val delayed = slowHost.get()?.takeIf { System.nanoTime() < it.second }?.first
             val hosts = (listOfNotNull(previous, request.url.host) + alternativeHosts)
-                .distinct().take(3)
+                .distinct()
+                .sortedBy { if (it == delayed) 1 else 0 }
+                .take(if (thumbnailMode) 2 else 3)
             var lastError: IOException? = null
             val started = System.nanoTime()
-            val timedChain = chain.withConnectTimeout(4, TimeUnit.SECONDS)
-                .withReadTimeout(9, TimeUnit.SECONDS)
+            val timedChain = chain.withConnectTimeout(if (thumbnailMode) 2 else 4, TimeUnit.SECONDS)
+                .withReadTimeout(if (thumbnailMode) 5 else 9, TimeUnit.SECONDS)
 
             for (host in hosts) {
                 if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) > 18_000) break
                 val candidateUrl = request.url.newBuilder().host(host).build()
                 for (attempt in 0 until 1) {
+                    if (chain.call().isCanceled()) throw IOException("Canceled")
+                    val sent = System.nanoTime()
                     val response = try {
                         timedChain.proceed(request.newBuilder().url(candidateUrl).build())
                     } catch (error: IOException) {
+                        if (chain.call().isCanceled()) throw error
+                        if (!thumbnailMode) slowHost.set(host to (System.nanoTime() + TimeUnit.SECONDS.toNanos(45)))
                         lastError = error
                         Log.w("SeluraNHentai", "Image CDN request timed out on $host")
                         continue
@@ -567,7 +620,12 @@ class NHentai(
                     }
                     val contentType = response.header("Content-Type").orEmpty().lowercase()
                     if (response.isSuccessful && !contentType.startsWith("text/html")) {
-                        rememberGoodHost(host)
+                        // Deliver slow successes immediately, but prefer an alternate on subsequent pages.
+                        if (!thumbnailMode && System.nanoTime() - sent > TimeUnit.SECONDS.toNanos(3)) {
+                            slowHost.set(host to (System.nanoTime() + TimeUnit.SECONDS.toNanos(45)))
+                        } else {
+                            rememberGoodHost(host)
+                        }
                         return response
                     }
                     val retryable = response.code == 404 || response.code == 408 ||
