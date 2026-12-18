@@ -59,8 +59,14 @@ class SeluraNhentaiTests(unittest.TestCase):
         self.assertIn("lastGoodHost()", source)
         self.assertIn("rememberGoodHost(host)", source)
         self.assertIn("response.code == 404", source)
-        self.assertIn("versionCode = 4", (self.provider / "build.gradle.kts").read_text())
+        self.assertIn("versionCode = 5", (self.provider / "build.gradle.kts").read_text())
         self.assertIn("response.close()", source)
+        self.assertIn('chapter.url == "/g/${cached.id}/"', source)
+        self.assertIn("super.fetchPageList(chapter)", source)
+        self.assertIn("TimeUnit.SECONDS.toNanos(90)", source)
+        self.assertIn("cached.paths.mapIndexed", source)
+        self.assertIn("chain.call().isCanceled()", source)
+        self.assertIn("if (it == delayed) 1 else 0", source)
 
     def test_browse_thumbnail_host_is_stable(self):
         source = (self.provider / "NHentai.kt").read_text()
