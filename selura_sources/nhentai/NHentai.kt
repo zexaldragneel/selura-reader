@@ -403,7 +403,9 @@ class NHentai(
     private fun rememberPages(data: Hentai) {
         if (data.pages.isEmpty() || data.pages.size > 2000 ||
             data.pages.size != data.numPages || data.pages.any { it.path.isBlank() }
-        ) return
+        ) {
+            return
+        }
         recentGallery.set(RecentGallery(data.id.toString(), data.pages.map { it.path }, System.nanoTime()))
     }
 
